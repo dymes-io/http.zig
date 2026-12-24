@@ -595,6 +595,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
                                     // impossible to fail when false is passed
                                     http_conn.requestDone(self.retain_allocated_bytes, false) catch unreachable;
+                                    self.loop.remove(conn);
                                     conn.close();
                                     self.disown(conn);
                                     if (self.full) self.enableListener(listener);
@@ -714,6 +715,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 };
                 self.request_list.insert(conn);
                 errdefer {
+                    self.loop.remove(conn);
                     conn.close();
                     self.disown(conn);
                 }
@@ -752,6 +754,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 switch (http_conn.handover) {
                     .close, .unknown => {
                         closed_bool.* = true;
+                        self.loop.remove(conn);
                         conn.close();
                         self.release(conn);
                     },
@@ -768,6 +771,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         if (comptime WSH == httpz.DummyWebsocketHandler) {
                             std.debug.print("Your httpz handler must have a `WebsocketHandler` declaration. This must be the same type passed to `httpz.upgradeWebsocket`. Closing the connection.\n", .{});
                             closed_bool.* = true;
+                            self.loop.remove(conn);
                             conn.close();
                             self.release(conn);
                             continue;
@@ -781,6 +785,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         loop.switchToOneShot(conn) catch {
                             metrics.internalError();
                             closed_bool.* = true;
+                            self.loop.remove(conn);
                             conn.close();
                             self.release(conn);
                             continue;
@@ -934,8 +939,12 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             var conn = list.head;
             while (conn) |c| {
                 conn = c.next;
+                // Off its list already, so released, not disowned. A request that
+                // came in part is cleared before another client gets its HTTPConn.
+                c.protocol.http.requestDone(self.retain_allocated_bytes, false) catch unreachable;
+                self.loop.remove(c);
                 c.close();
-                self.disown(c);
+                self.release(c);
             }
         }
 
@@ -1089,6 +1098,17 @@ fn KQueue(comptime WSH: type) type {
 
         fn monitorRead(self: *Self, conn: *Conn(WSH)) !void {
             try self.change(conn.getSocket(), @intFromPtr(conn), posix.system.EVFILT.READ, posix.system.EV.ADD | posix.system.EV.ENABLE, 0);
+        }
+
+        fn remove(self: *Self, conn: *Conn(WSH)) void {
+            _ = posix.kevent(self.fd, &.{.{
+                .ident = @intCast(conn.getSocket()),
+                .filter = posix.system.EVFILT.READ,
+                .flags = posix.system.EV.DELETE,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            }}, &.{}, null) catch {};
         }
 
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
@@ -1247,6 +1267,13 @@ fn EPoll(comptime WSH: type) type {
                 .events = linux.EPOLL.IN | linux.EPOLL.RDHUP,
             };
             return posix.epoll_ctl(self.fd, linux.EPOLL.CTL_ADD, conn.getSocket(), &event);
+        }
+
+        // Closing a socket takes it out of epoll only when no other copy of it is
+        // open. A child process holds one of every socket from its fork to its
+        // exec, so it is taken out by hand, before it is closed.
+        fn remove(self: *Self, conn: *Conn(WSH)) void {
+            posix.epoll_ctl(self.fd, linux.EPOLL.CTL_DEL, conn.getSocket(), null) catch {};
         }
 
         fn rearmRead(self: *Self, conn: *Conn(WSH)) !void {
