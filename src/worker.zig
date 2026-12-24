@@ -561,6 +561,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 };
                 now = timestamp(now);
                 var closed_conn = false;
+                var signaled = false;
 
                 while (it.next()) |event| {
                     switch (event) {
@@ -568,7 +569,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                             log.err("Failed to accept connection: {}", .{err});
                             std.Thread.sleep(std.time.ns_per_ms * 5);
                         },
-                        .signal => self.processSignal(&closed_conn),
+                        .signal => signaled = true,
                         .recv => |conn| switch (conn.protocol) {
                             .http => |http_conn| {
                                 switch (http_conn.getState()) {
@@ -617,6 +618,13 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 const batch_size = thread_pool.batch_size;
                 if (batch_size > 0) {
                     thread_pool.flush(batch_size);
+                }
+
+                // After the whole batch, because it frees connections. A thread can
+                // close and hand over a connection between our wait returning and
+                // here, and that connection may have its own event in this batch.
+                if (signaled) {
+                    self.processSignal(&closed_conn);
                 }
 
                 if (self.full and closed_conn) {
@@ -736,14 +744,16 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 break :blk head;
             };
 
+            // These are off the list already, so they are released, not disowned:
+            // removing one again would drop whatever was handed over since.
             while (c) |conn| {
                 c = conn.next;
                 const http_conn = conn.protocol.http;
                 switch (http_conn.handover) {
                     .close, .unknown => {
                         closed_bool.* = true;
-                        // http handler already closed the socket
-                        self.disown(conn);
+                        conn.close();
+                        self.release(conn);
                     },
                     .disown => {
                         // When res.disown() was called, we immediately removed
@@ -752,14 +762,14 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                         // before we get back here.
                         // https://github.com/karlseguin/http.zig/issues/129#issuecomment-3031411404
                         closed_bool.* = true;
-                        self.disown(conn);
+                        self.release(conn);
                     },
                     .websocket => |ptr| {
                         if (comptime WSH == httpz.DummyWebsocketHandler) {
                             std.debug.print("Your httpz handler must have a `WebsocketHandler` declaration. This must be the same type passed to `httpz.upgradeWebsocket`. Closing the connection.\n", .{});
                             closed_bool.* = true;
                             conn.close();
-                            self.disown(conn);
+                            self.release(conn);
                             continue;
                         }
 
@@ -772,7 +782,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                             metrics.internalError();
                             closed_bool.* = true;
                             conn.close();
-                            self.disown(conn);
+                            self.release(conn);
                             continue;
                         };
                     },
@@ -813,15 +823,9 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                     return;
                 },
                 .close, .unknown => {
-                    // We _have_ to close the connection here in order to avoid
-                    // a bad race condition. By closing it here, we [automatically]
-                    // remove the connection from epoll/kqueue, which ensures that
-                    // in a single loop through ready-event we won't process both
-                    // a signal and a recv message.
-                    // If we don't do this here, then you'd get a segfault if
-                    // the signal cleared the connetion, and then in recv we'd
-                    // try to call conn.getState() after the signal.
-                    posix.close(http_conn.stream.handle);
+                    // The socket is closed in processSignal, on the event loop's
+                    // thread. Closed here, it raced epoll_wait: an event could still
+                    // arrive for a connection that disown() had already freed.
                 },
                 .websocket, .disown => {},
             }
@@ -854,8 +858,13 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 .keepalive => self.keepalive_list.remove(conn),
                 .active => unreachable,
             }
+            self.release(conn);
+        }
+
+        // Frees a connection that is on no list.
+        fn release(self: *Self, conn: *Conn(WSH)) void {
             self.len -= 1;
-            self.http_conn_pool.release(http_conn);
+            self.http_conn_pool.release(conn.protocol.http);
             self.conn_mem_pool.destroy(conn);
         }
 
@@ -907,6 +916,8 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             while (conn) |c| {
                 const timeout = c.protocol.http.timeout;
                 if (timeout > now) {
+                    // Those ahead of it are about to be freed.
+                    c.prev = null;
                     list.head = c;
                     return .{ timed_out, count, timeout };
                 }
@@ -1912,4 +1923,28 @@ fn expectList(expected: []const i32, list: List(TestNode)) !void {
         prev = node.prev;
     }
     try t.expectEqual(0, i);
+}
+
+test "NonBlocking: a connection that outlives a timeout sweep doesn't point at one that didn't" {
+    if (comptime httpz.blockingMode()) return error.SkipZigTest;
+
+    const C = Conn(httpz.DummyWebsocketHandler);
+    const W = NonBlocking(*httpz.Server(void), httpz.DummyWebsocketHandler);
+
+    var http: [3]HTTPConn = undefined;
+    var conns: [3]C = undefined;
+    var list = List(C){};
+    for (&http, &conns, [_]u32{ 10, 20, 30 }) |*h, *c, timeout| {
+        h.timeout = timeout;
+        c.* = .{ .next = null, .prev = null, .protocol = .{ .http = h } };
+        list.insert(c);
+    }
+
+    const timed_out, const count, const next = W.collectTimedOut(&list, 20);
+    try t.expectEqual(2, count);
+    try t.expectEqual(30, next.?);
+    try t.expectEqual(&conns[0], timed_out.head.?);
+    try t.expectEqual(&conns[1], timed_out.tail.?);
+    try t.expectEqual(&conns[2], list.head.?);
+    try t.expectEqual(null, conns[2].prev);
 }
